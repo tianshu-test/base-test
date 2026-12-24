@@ -7,9 +7,9 @@
 <style>
   /* 浅色 / 深色主题：背景由多维表格容器提供，这里只设置元素颜色 */
   :root { --text: #1f2329; --sub: #646a73; --line: #dee0e3; --primary: #1456f0; --primary-off: #bacefd;
-          --tag-bg: #f2f3f5; --new-bg: #e8ffea; --new: #00b42a; --err: #f54a45; }
+          --tag-bg: #f2f3f5; --new-bg: #e8ffea; --new: #00b42a; --err: #f54a45; --warn: #de7802; }
   :root[data-theme="DARK"] { --text: #ebebeb; --sub: #a6a6a6; --line: #434343; --primary: #4571e1; --primary-off: #2f3f6b;
-          --tag-bg: #333; --new-bg: #1f3a26; --new: #4cd263; --err: #f76964; }
+          --tag-bg: #333; --new-bg: #1f3a26; --new: #4cd263; --err: #f76964; --warn: #f3a23b; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Tahoma, "PingFang SC", "Microsoft Yahei", Arial, sans-serif;
          font-size: 14px; color: var(--text); margin: 16px; }
   h3 { margin: 0 0 8px; font-size: 16px; }
@@ -17,97 +17,186 @@
   button { width: 100%; padding: 8px 0; font-size: 14px; color: #fff; background: var(--primary); border: 0; border-radius: 6px; cursor: pointer; }
   button:disabled { background: var(--primary-off); cursor: default; }
   table { width: 100%; border-collapse: collapse; margin-top: 16px; }
-  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); }
-  td.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .people { color: var(--sub); font-size: 12px; margin-top: 4px; line-height: 1.6; }
+  .people.warn { color: var(--warn); }
+  .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
   .new { background: var(--new-bg); color: var(--new); }
   .upd { background: var(--tag-bg); color: var(--sub); }
-  #msg { margin-top: 12px; line-height: 1.6; }
+  #msg { margin-top: 12px; line-height: 1.6; white-space: pre-line; }
   #msg.err { color: var(--err); }
 </style>
 </head>
 <body>
   <h3>版本用例统计同步</h3>
-  <p class="desc">统计所有名称以「总表」结尾的数据表的记录数，写入「版本用例统计」表的「用例总数」列。新版本会自动新增一行。</p>
+  <p class="desc">统计所有名称以「总表」结尾的数据表：用例总数写入「版本信息统计」，每个设计人的用例数写入「版本人员用例统计」。新版本、新设计人会自动新增行。</p>
   <button id="run">开始同步</button>
   <div id="msg"></div>
   <table id="result" hidden>
-    <thead><tr><th>版本</th><th style="text-align:right">用例总数</th><th></th></tr></thead>
+    <thead><tr><th>版本 / 设计人</th><th style="text-align:right">用例总数</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
 
 <script type="module">
 import { bitable } from 'https://esm.sh/@lark-base-open/js-sdk@0.5';
 
-// ===== 配置 =====
-const STATS_TABLE_NAME = '版本用例统计';
+// ===== 配置（按表 ID 查找，表改名不受影响）=====
+const STATS_TABLE_ID = 'tblOzXejn3fDgyGB';    // 版本信息统计：版本 | 用例总数
+const PEOPLE_TABLE_ID = 'tblv4VmL20JjChyd';   // 版本人员用例统计：版本 | 设计人 | 用例数
 const VERSION_FIELD = '版本';
 const COUNT_FIELD = '用例总数';
+const PERSON_FIELD = '设计人';
+const PERSON_COUNT_FIELD = '用例数';
+const CREATOR_FIELD = '创建人';               // 总表中记录设计人的列
+const EMPTY_PERSON = '未填写';
 const SOURCE_PATTERN = /总表$/;
+const PAGE = 500;                             // 每次读 / 写的记录数
 
 const $ = (id) => document.getElementById(id);
 const versionKey = (s) => String(s || '').replace(/\s/g, '').replace(SOURCE_PATTERN, '');
 const say = (text, isErr = false) => { $('msg').textContent = text; $('msg').className = isErr ? 'err' : ''; };
+
+// 单元格值转文本（兼容文本、单选、人员等字段）
+function cellText(v) {
+  if (v == null) return '';
+  if (Array.isArray(v)) return v.map(cellText).join('');
+  if (typeof v === 'object') return String(v.text ?? v.name ?? '');
+  return String(v);
+}
+
+// 分页读取整张表的记录
+async function readAll(table) {
+  const all = [];
+  let pageToken;
+  do {
+    const page = await table.getRecords({ pageSize: PAGE, pageToken });
+    all.push(...page.records);
+    pageToken = page.hasMore ? page.pageToken : undefined;
+  } while (pageToken);
+  return all;
+}
+
+// 分批调用批量接口
+async function inBatches(list, fn) {
+  for (let i = 0; i < list.length; i += PAGE) await fn(list.slice(i, i + PAGE));
+}
+
+async function getTable(metas, id, label) {
+  if (!metas.some((m) => m.id === id)) throw new Error(`没有找到「${label}」表（ID ${id}），请确认它没有被删除`);
+  return bitable.base.getTableById(id);
+}
+
+async function getField(table, name, label) {
+  try { return await table.getFieldByName(name); }
+  catch { throw new Error(`「${label}」表中没有找到「${name}」列`); }
+}
 
 async function sync() {
   $('run').disabled = true;
   $('result').hidden = true;
   say('正在统计…');
   try {
-    // 1. 找出所有版本总表并统计记录数
     const metas = await bitable.base.getTableMetaList();
-    const stats = metas.find((m) => m.name === STATS_TABLE_NAME);
-    if (!stats) throw new Error(`没有找到数据表「${STATS_TABLE_NAME}」`);
-    const sources = metas.filter((m) => m.id !== stats.id && SOURCE_PATTERN.test(m.name))
-                         .sort((a, b) => a.name.localeCompare(b.name));
+    const statsTable = await getTable(metas, STATS_TABLE_ID, '版本信息统计');
+    const peopleTable = await getTable(metas, PEOPLE_TABLE_ID, '版本人员用例统计');
+    const sources = metas
+      .filter((m) => m.id !== STATS_TABLE_ID && m.id !== PEOPLE_TABLE_ID && SOURCE_PATTERN.test(m.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
     if (!sources.length) throw new Error('没有找到名称以「总表」结尾的数据表');
 
-    const counts = [];
-    for (const m of sources) {
+    // 1. 读取每张总表：总数 + 按创建人计数
+    const results = [];   // { name, count, people: Map<设计人, 条数> | null }
+    for (const [i, m] of sources.entries()) {
+      say(`正在统计 ${m.name}（${i + 1}/${sources.length}）…`);
       const t = await bitable.base.getTableById(m.id);
-      const ids = await t.getRecordIdList();
-      counts.push({ name: m.name, count: ids.length });
-    }
-
-    // 2. 读取统计表现有行
-    const statsTable = await bitable.base.getTableById(stats.id);
-    const verField = await statsTable.getFieldByName(VERSION_FIELD);
-    const cntField = await statsTable.getFieldByName(COUNT_FIELD);
-    const existing = new Map();
-    let pageToken;
-    do {
-      const page = await statsTable.getRecords({ pageSize: 500, pageToken });
-      for (const r of page.records) {
-        const v = r.fields[verField.id];
-        const text = Array.isArray(v) ? v.map((s) => s.text || '').join('') : (v || '');
-        const k = versionKey(text);
-        if (k && !existing.has(k)) existing.set(k, r.recordId);
+      const creatorMeta = (await t.getFieldMetaList()).find((f) => f.name === CREATOR_FIELD);
+      const records = await readAll(t);
+      let people = null;
+      if (creatorMeta) {
+        people = new Map();
+        for (const r of records) {
+          const p = cellText(r.fields[creatorMeta.id]).trim() || EMPTY_PERSON;
+          people.set(p, (people.get(p) || 0) + 1);
+        }
       }
-      pageToken = page.hasMore ? page.pageToken : undefined;
-    } while (pageToken);
-
-    // 3. 批量更新或新增（官方建议用批量接口，不逐条写）
-    const toUpdate = [], toAdd = [];
-    for (const { name, count } of counts) {
-      const rid = existing.get(versionKey(name));
-      if (rid) toUpdate.push({ recordId: rid, fields: { [cntField.id]: count } });
-      else toAdd.push({ fields: { [verField.id]: [{ type: 'text', text: name }], [cntField.id]: count } });
+      results.push({ name: m.name, count: records.length, people });
     }
-    if (toUpdate.length) await statsTable.setRecords(toUpdate);
-    if (toAdd.length) await statsTable.addRecords(toAdd);
-    const added = toAdd.length;
 
+    say('正在写入统计表…');
+
+    // 2. 版本信息统计：更新或新增
+    const sVer = await getField(statsTable, VERSION_FIELD, '版本信息统计');
+    const sCnt = await getField(statsTable, COUNT_FIELD, '版本信息统计');
+    const statsRows = new Map();
+    for (const r of await readAll(statsTable)) {
+      const k = versionKey(cellText(r.fields[sVer.id]));
+      if (k && !statsRows.has(k)) statsRows.set(k, r.recordId);
+    }
+    const sUpd = [], sAdd = [];
+    for (const { name, count } of results) {
+      const rid = statsRows.get(versionKey(name));
+      if (rid) sUpd.push({ recordId: rid, fields: { [sCnt.id]: count } });
+      else sAdd.push({ fields: { [sVer.id]: [{ type: 'text', text: name }], [sCnt.id]: count } });
+    }
+    await inBatches(sUpd, (b) => statsTable.setRecords(b));
+    await inBatches(sAdd, (b) => statsTable.addRecords(b));
+
+    // 3. 版本人员用例统计：更新、新增、删除已不存在的人
+    const pVer = await getField(peopleTable, VERSION_FIELD, '版本人员用例统计');
+    const pName = await getField(peopleTable, PERSON_FIELD, '版本人员用例统计');
+    const pCnt = await getField(peopleTable, PERSON_COUNT_FIELD, '版本人员用例统计');
+    const peopleRows = new Map();   // "版本key|设计人" -> recordId
+    const dupRows = [];             // 重复行，删除
+    const rowsByVersion = new Map();
+    for (const r of await readAll(peopleTable)) {
+      const vk = versionKey(cellText(r.fields[pVer.id]));
+      const key = `${vk}|${cellText(r.fields[pName.id]).trim()}`;
+      if (peopleRows.has(key)) { dupRows.push(r.recordId); continue; }
+      peopleRows.set(key, r.recordId);
+      if (!rowsByVersion.has(vk)) rowsByVersion.set(vk, []);
+      rowsByVersion.get(vk).push({ key, recordId: r.recordId });
+    }
+    const pUpd = [], pAdd = [], pDel = [...dupRows];
+    for (const { name, people } of results) {
+      if (!people) continue;   // 没有「创建人」列的表不动它的人员数据
+      const vk = versionKey(name);
+      const seen = new Set();
+      for (const [person, n] of people) {
+        const key = `${vk}|${person}`;
+        seen.add(key);
+        const rid = peopleRows.get(key);
+        if (rid) pUpd.push({ recordId: rid, fields: { [pCnt.id]: n } });
+        else pAdd.push({ fields: { [pVer.id]: [{ type: 'text', text: name }], [pName.id]: [{ type: 'text', text: person }], [pCnt.id]: n } });
+      }
+      for (const row of rowsByVersion.get(vk) || []) if (!seen.has(row.key)) pDel.push(row.recordId);
+    }
+    await inBatches(pUpd, (b) => peopleTable.setRecords(b));
+    await inBatches(pAdd, (b) => peopleTable.addRecords(b));
+    await inBatches(pDel, (b) => peopleTable.deleteRecords(b));
+
+    // 4. 展示结果
     const tbody = $('result').querySelector('tbody');
     tbody.innerHTML = '';
-    for (const { name, count } of counts) {
-      const rid = existing.get(versionKey(name));
+    for (const { name, count, people } of results) {
+      const isNew = !statsRows.has(versionKey(name));
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td></td><td class="num">${count}</td><td><span class="tag ${rid ? 'upd' : 'new'}">${rid ? '已更新' : '新增'}</span></td>`;
-      tr.firstChild.textContent = name;
+      tr.innerHTML = `<td><div class="v"></div><div class="people"></div></td><td class="num">${count}</td>`
+                   + `<td><span class="tag ${isNew ? 'new' : 'upd'}">${isNew ? '新增' : '已更新'}</span></td>`;
+      tr.querySelector('.v').textContent = name;
+      const pd = tr.querySelector('.people');
+      if (people) {
+        pd.textContent = [...people].sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p} ${n}`).join(' · ');
+      } else {
+        pd.textContent = `没有「${CREATOR_FIELD}」列，未统计人员`;
+        pd.classList.add('warn');
+      }
       tbody.appendChild(tr);
     }
     $('result').hidden = false;
-    say(`同步完成：${counts.length} 个版本，其中新增 ${added} 个。${new Date().toLocaleString('zh-CN')}`);
+    say(`同步完成（${new Date().toLocaleString('zh-CN')}）\n`
+      + `版本：${results.length} 个，新增 ${sAdd.length} 个\n`
+      + `人员行：更新 ${pUpd.length}，新增 ${pAdd.length}，删除 ${pDel.length}`);
   } catch (e) {
     console.error(e);
     say('同步失败：' + (e && e.message ? e.message : e), true);
